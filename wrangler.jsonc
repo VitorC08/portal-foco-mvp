@@ -1,0 +1,10 @@
+{
+  "name": "portal-foco-mvp",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2026-05-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "PORTAL_SECURITY", "class_name": "PortalSecurity" }]
+  },
+  "migrations": [{ "tag": "v1-security", "new_sqlite_classes": ["PortalSecurity"] }]
+}

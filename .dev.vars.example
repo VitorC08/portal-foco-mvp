@@ -1,0 +1,9 @@
+TOPDESK_BASE_URL=""
+TOPDESK_API_USER=""
+TOPDESK_API_TOKEN=""
+TOPDESK_OPERATOR_MAP='{"operador.exemplo":"00000000-0000-0000-0000-000000000001"}'
+
+# Configure com npm run security:setup. Nunca use a credencial do Topdesk como senha do portal.
+PORTAL_USERS='{}'
+PORTAL_SESSION_SECRET=""
+PORTAL_ORIGIN="http://127.0.0.1:5173"

@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+npm run security:files
+npm run security:check
+npm audit --audit-level=moderate
+npm test
+npm run typecheck
