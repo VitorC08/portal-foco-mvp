@@ -85,3 +85,23 @@ A validação desta alteração usa dados fictícios e não consulta o Topdesk r
 - **Sincronizar Topdesk** atualiza os dados. Falhas de conexão ou de permissão aparecem no painel, sem substituir o histórico por dados fictícios.
 
 O mapa dos arquivos está em [GUIA-CODIGO.md](GUIA-CODIGO.md).
+
+
+## Resumo do dia
+
+Abra **Resumo do dia**, selecione um operador autorizado e a data (inicialmente ontem, no calendário de Brasília) e clique em **Gerar resumo**. Essa data é independente dos filtros de período das demais telas. O resultado apresenta a data, o número de chamados distintos, as categorias e os textos registrados com o número de cada chamado. A geração é extrativa, sem serviço de IA ou chave adicional: o portal organiza os registros, sem inferir ações ou resultados a partir do assunto do chamado.
+
+A rota autenticada `GET /api/daily-summary?user=...&date=AAAA-MM-DD` usa:
+
+- `/tas/api/incidents/timeregistrations`: `id`, `operator.id`, `parent.id`, `entryDate`, `notes` e `timeSpent` (segundos, inclusive ajustes negativos). O filtro FIQL exige o UUID do operador e `entryDate >= início do dia` e `< início do dia seguinte`. `creationDate` não substitui a data do apontamento: um lançamento retroativo pertence ao dia informado em `entryDate`.
+- `/tas/api/incidents`: `id`, `number`, `briefDescription` e `category`. A descrição breve identifica o contexto e não comprova uma atividade. Para descobrir chamados com ações, busca candidatos com `modificationDate >= início do dia`, incluindo arquivados/parciais (`all=true`), sem restringir pelo responsável atual. Não há limite superior em `modificationDate`, pois uma atualização posterior não deve ocultar uma ação anterior.
+- `/tas/api/incidents/id/{id}/actions`: `id`, `operator.id`, `entryDate`, `plainText` e, se necessário, `memoText`. Todas as páginas são verificadas; somente ações com UUID do operador selecionado e `entryDate` dentro do dia entram no resultado. Ações de outros autores e registros sem autoria/data comprováveis são excluídos. Os textos são tratados como texto, sem renderizar HTML.
+- `/tas/api/incidents/id/{id}`: recupera o contexto de chamados encontrados por apontamentos que não estejam na lista de candidatos, inclusive quando reatribuídos ou modificados fora do recorte de descoberta.
+
+O fuso IANA `America/Sao_Paulo` determina os limites enviados à API e a conferência local de cada registro, inclusive em datas históricas com horário de verão. Datas de criação/finalização/fechamento do chamado nunca comprovam atuação. Um chamado só entra na contagem com ação ou apontamento válido daquele usuário no dia; registros repetidos são deduplicados por tipo e ID. As categorias agrupam assuntos semelhantes, sem atribuir a todos uma ação comum não registrada.
+
+Se houver somente tempo apontado ou ação sem texto, a evidência continua visível, acompanhada da indicação de que não há descrição suficiente para afirmar o que foi feito. Apontamentos sem vínculo válido são informados como desconsiderados. Dias sem evidência têm estado vazio explícito. A cobertura é limitada aos registros que a conta da API pode ler; a conta precisa de acesso aos chamados e às ações, inclusive às anotações internas pertinentes.
+
+A consulta mantém a autenticação, a autorização por operador, os limites compartilhados, o cancelamento e as respostas sem cache do portal. Há até 4 leituras de ações simultâneas, prazo global de 45 segundos, limite de 1.000 candidatos, 10.000 apontamentos (10 páginas) e 10.000 ações por chamado, com limite de 2 MiB por resposta. Volumes maiores, paginação inválida, falhas ou permissões insuficientes retornam erro explícito, sem apresentar um resumo parcial como completo. Consultas de datas antigas em ambientes com muitos chamados podem atingir esses limites.
+
+Contrato conferido na [especificação oficial Incident Management 4.2.10 do Topdesk](https://developers.topdesk.com/swagger/incident_specification_4.2.10.yaml). Os testes automatizados usam respostas fictícias e cobrem autoria, fronteiras do dia, horário de verão, reatribuição, ausência de texto, paginação, falhas e controle de acesso. A compatibilidade e a abrangência das permissões precisam também ser conferidas com o ambiente real.
