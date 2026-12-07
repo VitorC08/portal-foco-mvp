@@ -9,6 +9,8 @@ const { emptySecurityData, securityTransition } = await import("../lib/security-
 const session = await import("../app/api/session/route.ts");
 const incidents = await import("../app/api/incidents/route.ts");
 const times = await import("../app/api/time-registrations/route.ts");
+const daily = await import("../app/api/daily-summary/route.ts");
+const dailyHelpers = await import("../lib/daily-summary.ts");
 const { limitedJson } = await import("../lib/http.ts");
 const { csvCell } = await import("../lib/csv.ts");
 
@@ -281,4 +283,170 @@ test("CSV neutraliza fórmulas, controles e mantém aspas/separadores na célula
   for (const value of ["=1+1", "+1", "-1", "@SUM(1)", "\t=1+1", "\r=1+1", "\n=1+1", "  =1+1", "＝1+1"]) assert.ok(csvCell(value).startsWith('"\''));
   assert.equal(csvCell('texto;"teste"'), '"texto;""teste"""');
   assert.equal(csvCell("normal"), '"normal"');
+});
+
+
+test("resumo exige sessão, operador autorizado e data válida", async () => {
+  assert.equal((await daily.GET(request("/api/daily-summary?date=2026-11-20"))).status, 401);
+  const auth = await cookie();
+  assert.equal((await daily.GET(request("/api/daily-summary?user=bob&date=2026-11-20", { headers: { Cookie: auth } }))).status, 403);
+  for (const date of ["", "2026-02-30", "20/11/2026"]) assert.equal((await daily.GET(request("/api/daily-summary?date=" + date, { headers: { Cookie: auth } }))).status, 400);
+  assert.equal((await daily.GET(request("/api/daily-summary?date=2026-11-20&scope=invalid", { headers: { Cookie: auth } }))).status, 400);
+  assert.equal(upstreamCalls, 0);
+});
+
+test("consulta ampliada mantém ações em reatribuídos e filtra autoria/data", async () => {
+  const auth = await cookie();
+  const ids = ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "cccccccc-cccc-cccc-cccc-cccccccccccc"];
+  const alice = "11111111-1111-1111-1111-111111111111";
+  globalThis.fetch = async value => {
+    const url = new URL(value); upstreamCalls++;
+    if (url.pathname.endsWith("timeregistrations")) {
+      assert.match(url.searchParams.get("query"), /entryDate=ge=2026-11-20T03:00:00.000Z;entryDate=lt=2026-11-21T03:00:00.000Z/);
+      const valid = { id: "t1", operator: { id: alice }, parent: { id: ids[2] }, entryDate: "2026-11-21T02:59:59Z", timeSpent: -60 };
+      return Response.json({ results: [valid, valid, { ...valid, id: "wrong-day", entryDate: "2026-11-21T03:00:00Z" }, { ...valid, id: "wrong-user", operator: { id: "bob" } }] });
+    }
+    if (url.pathname === "/tas/api/incidents") {
+      assert.equal(url.searchParams.get("query"), "modificationDate=ge=2026-11-20T03:00:00.000Z");
+      assert.equal(url.searchParams.get("all"), "true");
+      return Response.json(ids.slice(0, 2).map((id, i) => ({ id, number: "I-" + i, briefDescription: "Contexto, não atividade", category: { name: "Suporte" }, closedDate: "2026-11-20T12:00:00Z", operator: { id: "bob" } })));
+    }
+    if (!url.pathname.endsWith("actions")) return Response.json({ id: ids[2], number: "I-2", briefDescription: "Outro chamado", category: { name: "Suporte" } });
+    if (url.pathname.includes(ids[0])) {
+      const action = { id: "a1", entryDate: "2026-11-20T03:00:00Z", operator: { id: alice }, plainText: "Realizada análise de acesso." };
+      if (url.searchParams.get("start") === "0") return Response.json([action], { status: 206 });
+      assert.equal(url.searchParams.get("start"), "1");
+      return Response.json([action, { ...action, id: "old", entryDate: "2026-11-20T02:59:59Z", plainText: "Texto do dia anterior" }, { ...action, id: "other", operator: { id: "bob" } }]);
+    }
+    return Response.json([]);
+  };
+  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20&scope=all", { headers: { Cookie: auth } }));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  const body = await response.json();
+  assert.equal(body.scope, "all"); assert.equal(body.date, "2026-11-20"); assert.equal(body.count, 2);
+  assert.equal(body.groups.length, 1);
+  assert.deepEqual(body.groups[0].incidents.map(i => i.id), [ids[0], ids[2]]);
+  assert.equal(body.groups[0].incidents[0].evidence.length, 1);
+  assert.equal(body.groups[0].incidents[1].evidence[0].seconds, -60);
+  assert.match(body.warnings.join(" "), /não possuem texto suficiente/);
+  assert.ok(!JSON.stringify(body).includes("Texto do dia anterior"));
+});
+
+test("resumo trata dias vazios e não disfarça falhas de permissão", async () => {
+  const auth = await cookie();
+  globalThis.fetch = async url => new URL(url).pathname.endsWith("timeregistrations") ? Response.json({ results: [] }) : Response.json([]);
+  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20", { headers: { Cookie: auth } }));
+  const body = await response.json(); assert.equal(body.count, 0); assert.deepEqual(body.groups, []);
+  globalThis.fetch = async () => new Response(null, { status: 403 });
+  const failed = await daily.GET(request("/api/daily-summary?date=2026-11-20", { headers: { Cookie: auth } }));
+  assert.equal(failed.status, 502); assert.equal((await failed.json()).groups, undefined);
+});
+
+test("resumo bloqueia paginação externa sem vazar credenciais", async () => {
+  const auth = await cookie();
+  globalThis.fetch = async url => {
+    upstreamCalls++;
+    return new URL(url).pathname.endsWith("timeregistrations") ? Response.json({ results: [], next: "https://attacker.invalid/tas/api/incidents/timeregistrations" }) : Response.json([]);
+  };
+  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20", { headers: { Cookie: auth } }));
+  assert.equal(response.status, 502); assert.equal(upstreamCalls, 2);
+});
+
+test("resumo usa calendário de Brasília, inclusive mudança histórica de horário de verão", () => {
+  assert.equal(dailyHelpers.summaryDayStart("2026-11-20"), "2026-11-20T03:00:00.000Z");
+  assert.equal(dailyHelpers.summaryDayStart("2018-11-04"), "2018-11-04T03:00:00.000Z");
+  assert.equal(dailyHelpers.summaryDayStart("2018-11-05"), "2018-11-05T02:00:00.000Z");
+  assert.equal(dailyHelpers.validSummaryDay("2024-02-29"), true);
+  assert.equal(dailyHelpers.evidenceOnDay("2026-11-20T12:00:00", "alice", "2026-11-20", "alice"), false);
+  assert.equal(dailyHelpers.summaryText("<p>Análise &amp; validação</p><script>inventar()</script>"), "Análise & validação");
+});
+
+
+test("resumo não retorna atividades parciais quando a leitura de ações falha", async () => {
+  const auth = await cookie();
+  globalThis.fetch = async value => {
+    const url = new URL(value);
+    if (url.pathname.endsWith("timeregistrations")) return Response.json({ results: [] });
+    if (url.pathname.endsWith("actions")) return new Response(null, { status: 403 });
+    return Response.json([{ id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", number: "I-test" }]);
+  };
+  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20", { headers: { Cookie: auth } }));
+  assert.equal(response.status, 502); assert.equal((await response.json()).groups, undefined);
+});
+
+test("resumo recusa volume de candidatos excessivo e libera a reserva", async () => {
+  const auth = await cookie();
+  globalThis.fetch = async () => Response.json(Array.from({ length: 100 }, () => ({ id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" })), { status: 206 });
+  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20", { headers: { Cookie: auth } }));
+  assert.equal(response.status, 422); assert.equal((await response.json()).groups, undefined);
+  globalThis.fetch = async url => new URL(url).pathname.endsWith("timeregistrations") ? Response.json({ results: [] }) : Response.json([]);
+  assert.equal((await daily.GET(request("/api/daily-summary?date=2026-11-20", { headers: { Cookie: auth } }))).status, 200);
+});
+
+
+test("resumo padrão restringe candidatos antes do limite e preserva transferidos com apontamento", async () => {
+  const auth = await cookie();
+  const alice = "11111111-1111-1111-1111-111111111111";
+  const ownId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const closedId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const transferredId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  let broadRequests = 0;
+  let transferredReads = 0;
+  globalThis.fetch = async value => {
+    const url = new URL(value);
+    if (url.pathname === "/tas/api/incidents") {
+      const query = url.searchParams.get("query");
+      if (!query.includes(`operator.id=='${alice}'`)) {
+        broadRequests++;
+        return Response.json(Array.from({ length: 100 }, () => ({ id: closedId })), { status: 206 });
+      }
+      assert.equal(query, `operator.id=='${alice}';modificationDate=ge=2026-11-20T03:00:00.000Z`);
+      assert.ok(!query.includes("modificationDate=lt="));
+      return Response.json([{ id: ownId, number: "I-own" }, { id: closedId, number: "I-closed", closedDate: "2026-11-20T12:00:00Z" }]);
+    }
+    if (url.pathname.endsWith("timeregistrations")) {
+      assert.equal(url.searchParams.get("query"), `operator.id=='${alice}';entryDate=ge=2026-11-20T03:00:00.000Z;entryDate=lt=2026-11-21T03:00:00.000Z`);
+      return Response.json({ results: [{ id: "t-transferred", parent: { id: transferredId }, operator: { id: alice }, entryDate: "2026-11-20T10:00:00Z", timeSpent: 1800, notes: "Investigado erro de acesso" }] });
+    }
+    if (url.pathname.endsWith("actions")) {
+      if (url.pathname.includes(ownId)) return Response.json([
+        { id: "a-own", entryDate: "2026-11-20T12:00:00Z", operator: { id: alice }, plainText: "Conferida configuração" },
+        { id: "a-other", entryDate: "2026-11-20T13:00:00Z", operator: { id: "bob" }, plainText: "Trabalho de outra pessoa" },
+        { id: "a-next", entryDate: "2026-11-21T03:00:00Z", operator: { id: alice }, plainText: "Trabalho do dia seguinte" },
+      ]);
+      if (url.pathname.includes(transferredId)) return Response.json([{ id: "a-transferred", entryDate: "2026-11-20T11:00:00Z", operator: { id: alice }, plainText: "Encaminhada análise à equipe" }]);
+      return Response.json([]);
+    }
+    assert.ok(url.pathname.endsWith(transferredId));
+    transferredReads++;
+    return Response.json({ id: transferredId, number: "I-transferred", operator: { id: "bob" } });
+  };
+  // A client-supplied ID must not override the operator resolved from the session/map.
+  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20&operatorId=bob", { headers: { Cookie: auth } }));
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.scope, "operator");
+  assert.equal(body.count, 2);
+  assert.equal(broadRequests, 0);
+  assert.equal(transferredReads, 1);
+  const considered = body.groups.flatMap(group => group.incidents);
+  assert.equal(considered.find(i => i.id === ownId).evidence.length, 1);
+  assert.equal(considered.find(i => i.id === transferredId).evidence.length, 2);
+  assert.ok(!considered.some(i => i.id === closedId));
+});
+
+test("limite da consulta ampliada explica a busca global e sugere filtro por usuário", async () => {
+  const auth = await cookie();
+  globalThis.fetch = async value => {
+    const url = new URL(value);
+    assert.equal(url.searchParams.get("query"), "modificationDate=ge=2026-11-20T03:00:00.000Z");
+    return Response.json(Array.from({ length: 100 }, () => ({ id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" })), { status: 206 });
+  };
+  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20&scope=all", { headers: { Cookie: auth } }));
+  assert.equal(response.status, 422);
+  const body = await response.json();
+  assert.match(body.error, /todos os responsáveis/);
+  assert.match(body.error, /Meus chamados e apontamentos/);
+  assert.equal(body.groups, undefined);
 });
