@@ -2,7 +2,12 @@ import { completionDay } from "./hours";
 
 export type DailyEvidence = { id: string; kind: "action" | "time"; date: string; text: string; seconds: number | null };
 export type DailyIncident = { id: string; number: string; title: string; category: string; evidence: DailyEvidence[] };
-export type DailySummary = { configured: boolean; date: string; user: string; count: number; groups: { category: string; incidents: DailyIncident[] }[]; warnings: string[] };
+export type SummaryScope = "operator" | "all";
+export const summaryScopeDescription: Record<SummaryScope, string> = {
+  operator: "Busca ações nos chamados sob sua responsabilidade atual e nos chamados encontrados pelos seus apontamentos do dia, inclusive transferidos. Ações em chamados transferidos sem apontamento de tempo podem ficar fora deste recorte; para procurá-las, use a consulta ampliada.",
+  all: "Procura suas ações também em chamados de outros responsáveis, incluindo transferidos sem apontamento de tempo. A consulta ampliada pode atingir o limite de volume ou tempo da integração.",
+};
+export type DailySummary = { configured: boolean; date: string; user: string; scope: SummaryScope; count: number; groups: { category: string; incidents: DailyIncident[] }[]; warnings: string[] };
 
 export function validSummaryDay(value: string) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;

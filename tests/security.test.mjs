@@ -291,10 +291,11 @@ test("resumo exige sessão, operador autorizado e data válida", async () => {
   const auth = await cookie();
   assert.equal((await daily.GET(request("/api/daily-summary?user=bob&date=2026-11-20", { headers: { Cookie: auth } }))).status, 403);
   for (const date of ["", "2026-02-30", "20/11/2026"]) assert.equal((await daily.GET(request("/api/daily-summary?date=" + date, { headers: { Cookie: auth } }))).status, 400);
+  assert.equal((await daily.GET(request("/api/daily-summary?date=2026-11-20&scope=invalid", { headers: { Cookie: auth } }))).status, 400);
   assert.equal(upstreamCalls, 0);
 });
 
-test("resumo usa autoria/data do registro, inclui reatribuídos e ignora fechamento sem atuação", async () => {
+test("consulta ampliada mantém ações em reatribuídos e filtra autoria/data", async () => {
   const auth = await cookie();
   const ids = ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "cccccccc-cccc-cccc-cccc-cccccccccccc"];
   const alice = "11111111-1111-1111-1111-111111111111";
@@ -319,11 +320,11 @@ test("resumo usa autoria/data do registro, inclui reatribuídos e ignora fechame
     }
     return Response.json([]);
   };
-  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20", { headers: { Cookie: auth } }));
+  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20&scope=all", { headers: { Cookie: auth } }));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Cache-Control"), "no-store");
   const body = await response.json();
-  assert.equal(body.date, "2026-11-20"); assert.equal(body.count, 2);
+  assert.equal(body.scope, "all"); assert.equal(body.date, "2026-11-20"); assert.equal(body.count, 2);
   assert.equal(body.groups.length, 1);
   assert.deepEqual(body.groups[0].incidents.map(i => i.id), [ids[0], ids[2]]);
   assert.equal(body.groups[0].incidents[0].evidence.length, 1);
@@ -381,4 +382,71 @@ test("resumo recusa volume de candidatos excessivo e libera a reserva", async ()
   assert.equal(response.status, 422); assert.equal((await response.json()).groups, undefined);
   globalThis.fetch = async url => new URL(url).pathname.endsWith("timeregistrations") ? Response.json({ results: [] }) : Response.json([]);
   assert.equal((await daily.GET(request("/api/daily-summary?date=2026-11-20", { headers: { Cookie: auth } }))).status, 200);
+});
+
+
+test("resumo padrão restringe candidatos antes do limite e preserva transferidos com apontamento", async () => {
+  const auth = await cookie();
+  const alice = "11111111-1111-1111-1111-111111111111";
+  const ownId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const closedId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const transferredId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  let broadRequests = 0;
+  let transferredReads = 0;
+  globalThis.fetch = async value => {
+    const url = new URL(value);
+    if (url.pathname === "/tas/api/incidents") {
+      const query = url.searchParams.get("query");
+      if (!query.includes(`operator.id=='${alice}'`)) {
+        broadRequests++;
+        return Response.json(Array.from({ length: 100 }, () => ({ id: closedId })), { status: 206 });
+      }
+      assert.equal(query, `operator.id=='${alice}';modificationDate=ge=2026-11-20T03:00:00.000Z`);
+      assert.ok(!query.includes("modificationDate=lt="));
+      return Response.json([{ id: ownId, number: "I-own" }, { id: closedId, number: "I-closed", closedDate: "2026-11-20T12:00:00Z" }]);
+    }
+    if (url.pathname.endsWith("timeregistrations")) {
+      assert.equal(url.searchParams.get("query"), `operator.id=='${alice}';entryDate=ge=2026-11-20T03:00:00.000Z;entryDate=lt=2026-11-21T03:00:00.000Z`);
+      return Response.json({ results: [{ id: "t-transferred", parent: { id: transferredId }, operator: { id: alice }, entryDate: "2026-11-20T10:00:00Z", timeSpent: 1800, notes: "Investigado erro de acesso" }] });
+    }
+    if (url.pathname.endsWith("actions")) {
+      if (url.pathname.includes(ownId)) return Response.json([
+        { id: "a-own", entryDate: "2026-11-20T12:00:00Z", operator: { id: alice }, plainText: "Conferida configuração" },
+        { id: "a-other", entryDate: "2026-11-20T13:00:00Z", operator: { id: "bob" }, plainText: "Trabalho de outra pessoa" },
+        { id: "a-next", entryDate: "2026-11-21T03:00:00Z", operator: { id: alice }, plainText: "Trabalho do dia seguinte" },
+      ]);
+      if (url.pathname.includes(transferredId)) return Response.json([{ id: "a-transferred", entryDate: "2026-11-20T11:00:00Z", operator: { id: alice }, plainText: "Encaminhada análise à equipe" }]);
+      return Response.json([]);
+    }
+    assert.ok(url.pathname.endsWith(transferredId));
+    transferredReads++;
+    return Response.json({ id: transferredId, number: "I-transferred", operator: { id: "bob" } });
+  };
+  // A client-supplied ID must not override the operator resolved from the session/map.
+  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20&operatorId=bob", { headers: { Cookie: auth } }));
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.scope, "operator");
+  assert.equal(body.count, 2);
+  assert.equal(broadRequests, 0);
+  assert.equal(transferredReads, 1);
+  const considered = body.groups.flatMap(group => group.incidents);
+  assert.equal(considered.find(i => i.id === ownId).evidence.length, 1);
+  assert.equal(considered.find(i => i.id === transferredId).evidence.length, 2);
+  assert.ok(!considered.some(i => i.id === closedId));
+});
+
+test("limite da consulta ampliada explica a busca global e sugere filtro por usuário", async () => {
+  const auth = await cookie();
+  globalThis.fetch = async value => {
+    const url = new URL(value);
+    assert.equal(url.searchParams.get("query"), "modificationDate=ge=2026-11-20T03:00:00.000Z");
+    return Response.json(Array.from({ length: 100 }, () => ({ id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" })), { status: 206 });
+  };
+  const response = await daily.GET(request("/api/daily-summary?date=2026-11-20&scope=all", { headers: { Cookie: auth } }));
+  assert.equal(response.status, 422);
+  const body = await response.json();
+  assert.match(body.error, /todos os responsáveis/);
+  assert.match(body.error, /Meus chamados e apontamentos/);
+  assert.equal(body.groups, undefined);
 });

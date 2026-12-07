@@ -10,7 +10,7 @@
 | worker/security.ts | Durable Object que serializa e persiste as operações de segurança. |
 | lib/security-state.ts | Regras de frequência, concorrência e sessões. |
 | app/api/incidents/route.ts | Histórico e teste de conexão, com autorização, paginação e limites. |
-| app/api/daily-summary/route.ts | Consulta autorizada das evidências de atuação no dia, sem depender do responsável atual. |
+| app/api/daily-summary/route.ts | Consulta das evidências do dia: candidatos filtrados por responsável e apontamentos próprios; consulta ampliada opcional para transferidos. |
 | lib/daily-summary.ts | Datas em Brasília, validação de autoria/data e agrupamento das evidências. |
 | components/daily-summary.tsx | Data independente, geração explícita e apresentação do resumo com fontes e estados de erro/vazio. |
 | app/api/time-registrations/route.ts | Apontamentos autorizados em períodos de até 366 dias. |
